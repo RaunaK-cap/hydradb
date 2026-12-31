@@ -1115,11 +1115,38 @@ fn http_graph_scope(
 }
 
 fn accepts_ndjson(headers: &HeaderMap) -> bool {
-    headers.get_all(ACCEPT).iter().filter_map(|value| value.to_str().ok()).any(|value| {
-        value
-            .split(',')
-            .any(|media_type| media_type.trim().starts_with(NDJSON_CONTENT_TYPE))
-    })
+    headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.split(',').any(accept_entry_selects_ndjson))
+}
+
+/// True when one Accept media range names NDJSON and does not opt out with `q=0`.
+///
+/// The type is compared exactly and without regard to case, so a longer type that
+/// only shares the NDJSON prefix does not match. Parameters other than `q` are
+/// ignored. A missing `q` defaults to 1, matching RFC 9110.
+fn accept_entry_selects_ndjson(entry: &str) -> bool {
+    let mut parts = entry.split(';');
+    let media_type = parts.next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case(NDJSON_CONTENT_TYPE) {
+        return false;
+    }
+    for param in parts {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("q") && qvalue_is_zero(value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn qvalue_is_zero(value: &str) -> bool {
+    let value = value.trim().trim_matches('"');
+    value.parse::<f32>().is_ok_and(|quality| quality == 0.0)
 }
 
 #[derive(Clone, Copy)]
@@ -1731,6 +1758,69 @@ fn http_io_error(operation: &'static str, error: std::io::Error) -> GraphError {
     GraphError::CorruptValue {
         key: format!("client/http/{operation}"),
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod accepts_ndjson_tests {
+    use super::*;
+
+    fn headers_with_accept(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(ACCEPT, HeaderValue::from_str(value).expect("valid Accept header"));
+        }
+        headers
+    }
+
+    #[test]
+    fn plain_ndjson_accept_selects_streaming() {
+        assert!(accepts_ndjson(&headers_with_accept(&["application/x-ndjson"])));
+        assert!(accepts_ndjson(&headers_with_accept(&["application/x-ndjson; charset=utf-8"])));
+    }
+
+    #[test]
+    fn q_zero_opts_out_of_ndjson() {
+        assert!(!accepts_ndjson(&headers_with_accept(&["application/x-ndjson;q=0"])));
+        assert!(!accepts_ndjson(&headers_with_accept(&[
+            "application/json, application/x-ndjson;q=0"
+        ])));
+        assert!(!accepts_ndjson(&headers_with_accept(&["application/x-ndjson; q=0.0"])));
+    }
+
+    #[test]
+    fn mixed_case_ndjson_media_type_is_accepted() {
+        assert!(accepts_ndjson(&headers_with_accept(&["Application/X-NDJSON"])));
+        assert!(!accepts_ndjson(&headers_with_accept(&["Application/X-NDJSON;Q=0"])));
+    }
+
+    #[test]
+    fn prefix_only_media_type_does_not_select_ndjson() {
+        assert!(!accepts_ndjson(&headers_with_accept(&["application/x-ndjsonfoo"])));
+        assert!(!accepts_ndjson(&headers_with_accept(&["application/x-ndjson-extra"])));
+    }
+
+    #[test]
+    fn ndjson_among_other_accept_values_is_accepted() {
+        assert!(accepts_ndjson(&headers_with_accept(&["application/json, application/x-ndjson"])));
+        assert!(accepts_ndjson(&headers_with_accept(&[
+            "application/json, application/x-ndjson;q=0.8"
+        ])));
+    }
+
+    #[test]
+    fn ndjson_on_a_later_accept_header_is_accepted() {
+        assert!(accepts_ndjson(&headers_with_accept(&["application/json", "application/x-ndjson"])));
+        assert!(!accepts_ndjson(&headers_with_accept(&[
+            "application/json",
+            "application/x-ndjson;q=0"
+        ])));
+    }
+
+    #[test]
+    fn missing_or_json_accept_does_not_select_ndjson() {
+        assert!(!accepts_ndjson(&HeaderMap::new()));
+        assert!(!accepts_ndjson(&headers_with_accept(&["application/json"])));
     }
 }
 
